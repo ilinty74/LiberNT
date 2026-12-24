@@ -669,7 +669,38 @@ typedef struct _NDIS6_SG_CALL_CONTEXT
     PNET_BUFFER         NetBuffer;
     PVOID               OriginalContext;    /* caller's Context */
     BOOLEAN             WriteToDevice;
+    struct _NDIS6_SG_BOUNCE *Bounce;        /* coalesced copy of a chained NB */
 } NDIS6_SG_CALL_CONTEXT, *PNDIS6_SG_CALL_CONTEXT;
+
+/* The HAL's GetScatterGatherList maps only the MDL it is given and never
+ * follows Mdl->Next, while Windows walks the whole chain. A send NB that a
+ * miniport retreated without backfill (NdisRetreatNetBufferDataStart
+ * prepends a small MDL) would otherwise be transmitted as the few new bytes
+ * followed by unrelated memory. Such NBs are copied into one buffer first;
+ * the copy lives until NdisMFreeNetBufferSGList. */
+#define NDIS6_SG_BOUNCE_TAG 'bSN6'
+
+typedef struct _NDIS6_SG_BOUNCE
+{
+    LIST_ENTRY           Link;
+    PSCATTER_GATHER_LIST Sgl;
+    PMDL                 Mdl;
+    PVOID                Buffer;
+} NDIS6_SG_BOUNCE, *PNDIS6_SG_BOUNCE;
+
+static LIST_ENTRY Ndis6SgBounceList = { &Ndis6SgBounceList, &Ndis6SgBounceList };
+static KSPIN_LOCK Ndis6SgBounceLock;
+
+static VOID
+Ndis6SgFreeBounce(
+    _In_ PNDIS6_SG_BOUNCE Bounce)
+{
+    if (Bounce->Mdl != NULL)
+        IoFreeMdl(Bounce->Mdl);
+    if (Bounce->Buffer != NULL)
+        ExFreePoolWithTag(Bounce->Buffer, NDIS6_SG_BOUNCE_TAG);
+    ExFreePoolWithTag(Bounce, NDIS6_SG_BOUNCE_TAG);
+}
 
 /* Execution routine invoked by the DMA subsystem when a SGL is ready. We
  * unpack the bridge context, call the miniport's ProcessSGListHandler,
@@ -695,6 +726,16 @@ Ndis6SgExecutionRoutine(
     Handler = (Ext && Ext->SgDescriptionValid)
                   ? Ext->SgDescription.ProcessSGListHandler
                   : NULL;
+
+    if (ctx->Bounce != NULL && SGList != NULL)
+    {
+        KIRQL OldIrql;
+
+        ctx->Bounce->Sgl = SGList;
+        KeAcquireSpinLock(&Ndis6SgBounceLock, &OldIrql);
+        InsertTailList(&Ndis6SgBounceList, &ctx->Bounce->Link);
+        KeReleaseSpinLock(&Ndis6SgBounceLock, OldIrql);
+    }
 
     if (Handler != NULL)
     {
@@ -760,6 +801,59 @@ NdisMAllocateNetBufferSGList(
     ctx->NetBuffer       = NetBuffer;
     ctx->OriginalContext = Context;
     ctx->WriteToDevice   = WriteToDevice;
+    ctx->Bounce          = NULL;
+
+    if (WriteToDevice && MmGetMdlByteCount(Mdl) - MdlOffset < Length)
+    {
+        PNDIS6_SG_BOUNCE Bounce;
+        PMDL Src;
+        ULONG Copied = 0, Offset = MdlOffset;
+
+        Bounce = (PNDIS6_SG_BOUNCE)ExAllocatePoolWithTag(
+            NonPagedPool, sizeof(*Bounce), NDIS6_SG_BOUNCE_TAG);
+        if (Bounce == NULL)
+        {
+            ExFreePoolWithTag(ctx, NDIS6_SG_CTX_TAG);
+            return NDIS_STATUS_RESOURCES;
+        }
+        RtlZeroMemory(Bounce, sizeof(*Bounce));
+        Bounce->Buffer = ExAllocatePoolWithTag(NonPagedPool, Length, NDIS6_SG_BOUNCE_TAG);
+        if (Bounce->Buffer != NULL)
+            Bounce->Mdl = IoAllocateMdl(Bounce->Buffer, Length, FALSE, FALSE, NULL);
+        if (Bounce->Mdl == NULL)
+        {
+            Ndis6SgFreeBounce(Bounce);
+            ExFreePoolWithTag(ctx, NDIS6_SG_CTX_TAG);
+            return NDIS_STATUS_RESOURCES;
+        }
+        MmBuildMdlForNonPagedPool(Bounce->Mdl);
+
+        for (Src = Mdl; Src != NULL && Copied < Length; Src = Src->Next)
+        {
+            PUCHAR Va = (PUCHAR)MmGetSystemAddressForMdlSafe(Src, NormalPagePriority);
+            ULONG Count = MmGetMdlByteCount(Src);
+
+            if (Va == NULL)
+                break;
+            if (Offset < Count)
+            {
+                ULONG Chunk = min(Count - Offset, Length - Copied);
+                RtlCopyMemory((PUCHAR)Bounce->Buffer + Copied, Va + Offset, Chunk);
+                Copied += Chunk;
+            }
+            Offset = (Offset > Count) ? Offset - Count : 0;
+        }
+        if (Copied != Length)
+        {
+            Ndis6SgFreeBounce(Bounce);
+            ExFreePoolWithTag(ctx, NDIS6_SG_CTX_TAG);
+            return NDIS_STATUS_FAILURE;
+        }
+
+        ctx->Bounce = Bounce;
+        Mdl = Bounce->Mdl;
+        CurrentVa = Bounce->Buffer;
+    }
 
     Status = Ext->DmaAdapter->DmaOperations->GetScatterGatherList(
         Ext->DmaAdapter,
@@ -774,6 +868,8 @@ NdisMAllocateNetBufferSGList(
     if (!NT_SUCCESS(Status))
     {
         /* On sync failure the execution routine is NOT called — free ctx. */
+        if (ctx->Bounce != NULL)
+            Ndis6SgFreeBounce(ctx->Bounce);
         ExFreePoolWithTag(ctx, NDIS6_SG_CTX_TAG);
         return (NDIS_STATUS)Status;
     }
@@ -802,8 +898,30 @@ NdisMFreeNetBufferSGList(
      * context stashed in SGL->Reserved, but still wants a hint. We can't
      * reliably recover the original direction here — HalPutScatterGatherList
      * uses the stashed copy regardless, so the hint is cosmetic. */
-    Ext->DmaAdapter->DmaOperations->PutScatterGatherList(
-        Ext->DmaAdapter, pSGL, WriteToDevice);
+    {
+        PNDIS6_SG_BOUNCE Bounce = NULL;
+        PLIST_ENTRY Entry;
+        KIRQL OldIrql;
+
+        KeAcquireSpinLock(&Ndis6SgBounceLock, &OldIrql);
+        for (Entry = Ndis6SgBounceList.Flink; Entry != &Ndis6SgBounceList; Entry = Entry->Flink)
+        {
+            PNDIS6_SG_BOUNCE Candidate = CONTAINING_RECORD(Entry, NDIS6_SG_BOUNCE, Link);
+            if (Candidate->Sgl == pSGL)
+            {
+                RemoveEntryList(Entry);
+                Bounce = Candidate;
+                break;
+            }
+        }
+        KeReleaseSpinLock(&Ndis6SgBounceLock, OldIrql);
+
+        Ext->DmaAdapter->DmaOperations->PutScatterGatherList(
+            Ext->DmaAdapter, pSGL, WriteToDevice);
+
+        if (Bounce != NULL)
+            Ndis6SgFreeBounce(Bounce);
+    }
 }
 
 /* ============================================================================

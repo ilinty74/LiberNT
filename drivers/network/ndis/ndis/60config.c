@@ -44,7 +44,11 @@ Ndis6OpenParametersKey(
     RtlAppendUnicodeStringToString(&KeyName, Name);
     RtlAppendUnicodeToString(&KeyName, Ndis6ParametersKey);
     InitializeObjectAttributes(&ObjectAttributes, &KeyName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-    Status = ZwOpenKey(KeyHandle, KEY_ALL_ACCESS, &ObjectAttributes);
+    /* A driver whose INF adds no Parameters values has no Parameters key;
+     * create it empty so the driver still gets a configuration handle and
+     * NdisReadConfiguration reports each value as absent. */
+    Status = ZwCreateKey(KeyHandle, KEY_ALL_ACCESS, &ObjectAttributes, 0, NULL,
+                         REG_OPTION_NON_VOLATILE, NULL);
     ExFreePoolWithTag(KeyName.Buffer, NDIS6_TAG);
     return Status;
 }
