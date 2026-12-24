@@ -77,6 +77,9 @@ NwifiLinearizeNb(
 
 /* Build a single-buffer NBL around a freshly allocated frame buffer; the
  * per-NBL context records what the free path must release. */
+/* Headroom left before every TX frame for the miniport's own headers. */
+#define NWIFI_TX_BACKFILL 64
+
 static
 PNET_BUFFER_LIST
 NwifiBuildNbl(
@@ -84,15 +87,38 @@ NwifiBuildNbl(
     _In_ NDIS_HANDLE Pool,
     _In_ PUCHAR FrameBuffer,
     _In_ ULONG FrameLength,
-    _In_opt_ PNET_BUFFER_LIST OriginalNbl)
+    _In_opt_ PNET_BUFFER_LIST OriginalNbl,
+    _In_ ULONG Backfill)
 {
     PMDL Mdl;
     PNET_BUFFER_LIST Nbl;
     PNWIFI_NBL_CONTEXT Ctx;
+    PUCHAR Buffer = FrameBuffer;
 
-    Mdl = NdisAllocateMdl(Adapter->FilterHandle, FrameBuffer, FrameLength);
+    /*
+     * Native-802.11 miniports rewrite the header in place (Atheros retreats
+     * the NB by 4 bytes to turn it into a QoS data frame). Without headroom
+     * NDIS must prepend a separate MDL, which miniports written for Windows,
+     * where nwifi always leaves backfill, do not expect. Give TX frames the
+     * same room. On success the caller's buffer is replaced and freed here;
+     * on failure it stays with the caller.
+     */
+    if (Backfill != 0)
+    {
+        Buffer = (PUCHAR)NwifiAllocate(Backfill + FrameLength);
+        if (Buffer == NULL)
+        {
+            return NULL;
+        }
+        RtlZeroMemory(Buffer, Backfill);
+        RtlCopyMemory(Buffer + Backfill, FrameBuffer, FrameLength);
+    }
+
+    Mdl = NdisAllocateMdl(Adapter->FilterHandle, Buffer, Backfill + FrameLength);
     if (Mdl == NULL)
     {
+        if (Buffer != FrameBuffer)
+            NwifiFree(Buffer);
         return NULL;
     }
 
@@ -100,18 +126,23 @@ NwifiBuildNbl(
                                                 NWIFI_NBL_CONTEXT_SIZE,
                                                 0,
                                                 Mdl,
-                                                0,
+                                                Backfill,
                                                 FrameLength);
     if (Nbl == NULL)
     {
         NdisFreeMdl(Mdl);
+        if (Buffer != FrameBuffer)
+            NwifiFree(Buffer);
         return NULL;
     }
+
+    if (Buffer != FrameBuffer)
+        NwifiFree(FrameBuffer);
 
     Ctx = NWIFI_NBL_CTX(Nbl);
     Ctx->Adapter = Adapter;
     Ctx->OriginalNbl = OriginalNbl;
-    Ctx->DataBuffer = FrameBuffer;
+    Ctx->DataBuffer = Buffer;
     Ctx->DataLength = FrameLength;
     Ctx->Mdl = Mdl;
     Ctx->SendWait = NULL;
@@ -286,7 +317,7 @@ NwifiTranslateTxFrame(
     Payload = Frame + IEEE80211_MAC_HEADER_LEN + RFC1042_SNAP_HEADER_LEN;
     RtlCopyMemory(Payload, &Eth[ETH_HEADER_LEN], PayloadLength);
 
-    Nbl = NwifiBuildNbl(Adapter, Adapter->TxNblPool, Frame, FrameLength, OriginalNbl);
+    Nbl = NwifiBuildNbl(Adapter, Adapter->TxNblPool, Frame, FrameLength, OriginalNbl, NWIFI_TX_BACKFILL);
     if (Nbl == NULL)
     {
         NwifiFree(Frame);
@@ -310,7 +341,7 @@ NwifiTranslateTxFrame(
         SendCtx->Header.Revision = DOT11_EXTSTA_SEND_CONTEXT_REVISION_1;
         SendCtx->Header.Size = sizeof(DOT11_EXTSTA_SEND_CONTEXT);
         SendCtx->usExemptionActionType = 0;     /* open network: no exemption */
-        SendCtx->uPhyId = 0;                     /* let the miniport choose */
+        SendCtx->uPhyId = DOT11_PHY_ID_ANY;      /* any active PHY: phy 0 is not active on every miniport (Atheros 2.4 GHz is phy 1) */
         SendCtx->uDelayedSleepValue = 0;
         SendCtx->pvMediaSpecificInfo = NULL;
         SendCtx->uSendFlags = 0;
@@ -533,7 +564,7 @@ NwifiInjectL2Frame(
     RtlCopyMemory(Frame + IEEE80211_MAC_HEADER_LEN + RFC1042_SNAP_HEADER_LEN,
                   Payload, PayloadLength);
 
-    Nbl = NwifiBuildNbl(Adapter, Adapter->TxNblPool, Frame, FrameLength, NULL);
+    Nbl = NwifiBuildNbl(Adapter, Adapter->TxNblPool, Frame, FrameLength, NULL, NWIFI_TX_BACKFILL);
     if (Nbl == NULL)
     {
         NwifiFree(Frame);
@@ -551,7 +582,7 @@ NwifiInjectL2Frame(
     SendCtx->Header.Size = sizeof(DOT11_EXTSTA_SEND_CONTEXT);
     SendCtx->usExemptionActionType =
         SendUnencrypted ? DOT11_EXEMPT_ALWAYS : DOT11_EXEMPT_NO_EXEMPTION;
-    SendCtx->uPhyId = 0;
+    SendCtx->uPhyId = DOT11_PHY_ID_ANY;  /* phy 0 may not be active (Atheros: 2.4 GHz is phy 1) */
     SendCtx->uDelayedSleepValue = 0;
     SendCtx->pvMediaSpecificInfo = NULL;
     SendCtx->uSendFlags = 0;
@@ -710,7 +741,7 @@ NwifiTranslateRxFrame(
     Eth[ETH_TYPE_OFFSET + 1] = Snap->EtherType[1];
     RtlCopyMemory(&Eth[ETH_HEADER_LEN], Payload, PayloadLength);
 
-    Nbl = NwifiBuildNbl(Adapter, Adapter->RxNblPool, Eth, EthLength, NULL);
+    Nbl = NwifiBuildNbl(Adapter, Adapter->RxNblPool, Eth, EthLength, NULL, 0);
     if (Nbl == NULL)
     {
         NwifiFree(Eth);

@@ -101,6 +101,10 @@ typedef struct _NWIFI_ADAPTER
     EX_RUNDOWN_REF Rundown;
 
     NDIS_HANDLE   FilterHandle;
+    /* NDIS hands a miniport one OID request at a time; the MSM, the control
+     * device and the restart path issue them from different threads, so
+     * NwifiIssueRequest serializes them here. */
+    KMUTEX        OidMutex;
     BOOLEAN       LowerPrepared;
     BOOLEAN       Announced;
 

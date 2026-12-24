@@ -917,6 +917,46 @@ NwifiMsmConnect(
         NwifiSupplicantStop(Msm);
     }
 
+    /* The Windows connection service programs these before every connect,
+     * and some miniports (Atheros athw) never pick a candidate without them:
+     * any PHY, no excluded MAC addresses, and unencrypted frames excluded on
+     * a secure network. */
+    {
+        union
+        {
+            DOT11_PHY_ID_LIST List;
+            UCHAR Raw[FIELD_OFFSET(DOT11_PHY_ID_LIST, dot11PhyId) + 16 * sizeof(ULONG)];
+        } Phy;
+        DOT11_MAC_ADDRESS_LIST Excluded;
+        BOOLEAN ExcludeUnencrypted = Params->Secure ? TRUE : FALSE;
+        NDIS_STATUS PhyStatus;
+
+        RtlZeroMemory(&Phy, sizeof(Phy));
+        Phy.List.Header.Type = NDIS_OBJECT_TYPE_DEFAULT;
+        Phy.List.Header.Revision = DOT11_PHY_ID_LIST_REVISION_1;
+        Phy.List.Header.Size = sizeof(DOT11_PHY_ID_LIST);
+        Phy.List.uNumOfEntries = 1;
+        Phy.List.uTotalNumOfEntries = 1;
+        Phy.List.dot11PhyId[0] = DOT11_PHY_ID_ANY;
+        PhyStatus = NwifiDoRequest(Adapter, NdisRequestSetInformation, OID_DOT11_DESIRED_PHY_LIST,
+                                   &Phy.List, sizeof(DOT11_PHY_ID_LIST), NULL);
+        DPRINT("NWIFI: DESIRED_PHY_LIST any -> 0x%08X\n", PhyStatus);
+
+        RtlZeroMemory(&Excluded, sizeof(Excluded));
+        Excluded.Header.Type = NDIS_OBJECT_TYPE_DEFAULT;
+        Excluded.Header.Revision = DOT11_MAC_ADDRESS_LIST_REVISION_1;
+        Excluded.Header.Size = sizeof(DOT11_MAC_ADDRESS_LIST);
+        Excluded.uNumOfEntries = 0;
+        Excluded.uTotalNumOfEntries = 0;
+        PhyStatus = NwifiDoRequest(Adapter, NdisRequestSetInformation, OID_DOT11_EXCLUDED_MAC_ADDRESS_LIST,
+                                   &Excluded, FIELD_OFFSET(DOT11_MAC_ADDRESS_LIST, MacAddrs), NULL);
+        DPRINT("NWIFI: EXCLUDED_MAC_ADDRESS_LIST empty -> 0x%08X\n", PhyStatus);
+
+        PhyStatus = NwifiDoRequest(Adapter, NdisRequestSetInformation, OID_DOT11_EXCLUDE_UNENCRYPTED,
+                                   &ExcludeUnencrypted, sizeof(ExcludeUnencrypted), NULL);
+        DPRINT("NWIFI: EXCLUDE_UNENCRYPTED %u -> 0x%08X\n", ExcludeUnencrypted, PhyStatus);
+    }
+
     /* OID_DOT11_CONNECT_REQUEST has no payload; the lower miniport runs
      * scan/join/auth/assoc and reports progress through the
      * NDIS_STATUS_DOT11_* indications. */
@@ -1004,7 +1044,8 @@ NwifiMsmDisconnectLower(
 static
 NDIS_STATUS
 NwifiMsmResetLowerToInit(
-    _In_ PNWIFI_MSM Msm)
+    _In_ PNWIFI_MSM Msm,
+    _In_ BOOLEAN SetDefaultMib)
 {
     PNWIFI_ADAPTER Adapter = Msm->Adapter;
     union
@@ -1019,7 +1060,7 @@ NwifiMsmResetLowerToInit(
     RtlZeroMemory(&Reset, sizeof(Reset));
     Reset.Request.dot11ResetType = dot11_reset_type_phy_and_mac;
     RtlCopyMemory(Reset.Request.dot11MacAddress, Adapter->MacAddress, sizeof(Reset.Request.dot11MacAddress));
-    Reset.Request.bSetDefaultMIB = FALSE;
+    Reset.Request.bSetDefaultMIB = SetDefaultMib;
     Status = NwifiDoMethodRequest(Adapter, OID_DOT11_RESET_REQUEST, &Reset, sizeof(Reset.Request),
                                   sizeof(Reset), &Written, &Needed);
     if (Status == NDIS_STATUS_SUCCESS && Reset.Confirm.uStatusType == DOT11_STATUS_RESET_CONFIRM)
@@ -1049,12 +1090,23 @@ NwifiMsmReturnLowerToInit(
     if (Operating)
     {
         Status = NwifiDoRequest(Adapter, NdisRequestSetInformation, OID_DOT11_DISCONNECT_REQUEST, NULL, 0, NULL);
+        if (Status != NDIS_STATUS_SUCCESS)
+            DPRINT("NWIFI: DISCONNECT_REQUEST returned 0x%08X\n", Status);
         if (Status == NDIS_STATUS_INVALID_STATE || NeedsReset)
-            Status = NwifiMsmResetLowerToInit(Msm);
+            Status = NwifiMsmResetLowerToInit(Msm, FALSE);
     }
     else
     {
-        Status = NwifiMsmResetLowerToInit(Msm);
+        Status = NwifiMsmResetLowerToInit(Msm, FALSE);
+    }
+
+    /* The Atheros ar5212 miniport refused this reset after a roam that ended
+     * with CANDIDATE_LIST_EXHAUSTED, leaving the adapter outside INIT. Retry
+     * once with a full reset to the default MIB before giving up. */
+    if (Status != NDIS_STATUS_SUCCESS)
+    {
+        DPRINT1("NWIFI: reset keeping the MIB failed 0x%08X, retrying with default MIB\n", Status);
+        Status = NwifiMsmResetLowerToInit(Msm, TRUE);
     }
 
     if (Status != NDIS_STATUS_SUCCESS)

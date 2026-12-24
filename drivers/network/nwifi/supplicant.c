@@ -1127,7 +1127,9 @@ NwifiSupplicantSetAssociation(
             if (Offset + 2 + Length > RequestIeLength)
                 break;
             if (RequestIes[Offset] == IEEE80211_ELEMENT_RSN)
+            {
                 RsnaSetRsnIe(&Sup->Ctx, RequestIes + Offset, Length + 2);
+            }
             else if (RequestIes[Offset] == IEEE80211_ELEMENT_RSNXE)
                 RsnaSetRsnxe(&Sup->Ctx, RequestIes + Offset, Length + 2);
             Offset += 2 + Length;
@@ -1504,8 +1506,6 @@ NwifiSupplicantRxEapol(
     BOOLEAN QueueRefill = FALSE;
     NDIS_STATUS SendStatus;
 
-    UNREFERENCED_PARAMETER(DstMac);
-
     RtlZeroMemory(OutFrame, sizeof(OutFrame));
 
     /* No supplicant armed (open network, or PSK not seeded): consume the EAPOL
@@ -1533,6 +1533,22 @@ NwifiSupplicantRxEapol(
 
     /* The AP (authenticator) MAC is the frame source. */
     RsnaSetApAddr(&Sup->Ctx, SrcMac);
+
+    /* The supplicant address (SPA) is the address the AP sent this frame to.
+     * A miniport with virtual ports (Atheros athw) can report a different
+     * MAC through the attach parameters or OID_DOT11_MAC_ADDRESS than the one
+     * it associates with; message 2 then carries a MIC over the wrong address
+     * and goes out from an address the AP does not know. */
+    if (!(DstMac[0] & 0x01) &&
+        RtlCompareMemory(DstMac, Sup->OwnMac, IEEE80211_ADDR_LEN) != IEEE80211_ADDR_LEN)
+    {
+        DPRINT1("NWIFI: EAPOL addressed to %02x:%02x:%02x:%02x:%02x:%02x, not our %02x:%02x:%02x:%02x:%02x:%02x; using the AP's\n",
+                DstMac[0], DstMac[1], DstMac[2], DstMac[3], DstMac[4], DstMac[5],
+                Sup->OwnMac[0], Sup->OwnMac[1], Sup->OwnMac[2], Sup->OwnMac[3], Sup->OwnMac[4], Sup->OwnMac[5]);
+        RsnaSetStaAddr(&Sup->Ctx, DstMac);
+        RtlCopyMemory(Sup->OwnMac, DstMac, IEEE80211_ADDR_LEN);
+        RtlCopyMemory(Msm->Adapter->MacAddress, DstMac, IEEE80211_ADDR_LEN);
+    }
 
     NewState = RsnaRxEapol(&Sup->Ctx, Eapol, Length, OutFrame, &OutLen);
     Error = RsnaLastError(&Sup->Ctx);

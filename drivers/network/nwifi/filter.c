@@ -73,15 +73,23 @@ NwifiIssueRequest(
 
     Request->RequestId = &Context;
 
+    /* One outstanding request per lower miniport (Atheros athw crashes in its
+     * scan handler when a scan arrives while its reset request is pending). */
+    KeWaitForSingleObject(&Adapter->OidMutex, Executive, KernelMode, FALSE, NULL);
+
     Status = NdisFOidRequest(Adapter->FilterHandle, Request);
     if (Status == NDIS_STATUS_PENDING)
     {
+        DPRINT("NWIFI: oid 0x%08X pended (req %p), waiting\n", Oid, Request);
         /* NdisWaitEvent is alertable in this tree; the miniport owns the request until it completes */
         while (!NdisWaitEvent(&Context.Event, 0))
         {
         }
         Status = Context.Status;
+        DPRINT("NWIFI: oid 0x%08X completed after pending, status 0x%08X\n", Oid, Status);
     }
+
+    KeReleaseMutex(&Adapter->OidMutex, FALSE);
 
     if (BytesProcessed != NULL)
     {
@@ -275,6 +283,7 @@ NwifiFilterAttach(
 
     InitializeListHead(&Adapter->Link);
     NdisAllocateSpinLock(&Adapter->DataLock);
+    KeInitializeMutex(&Adapter->OidMutex, 0);
     ExInitializeRundownProtection(&Adapter->Rundown);
     Adapter->FilterHandle = NdisFilterHandle;
     Adapter->State = NwifiStatePaused;
@@ -348,11 +357,13 @@ NwifiPrepareLowerAdapter(
     ULONG Dot11PacketFilter;
     ULONG Bytes = 0;
     NDIS_STATUS Status;
+    NDIS_STATUS QueryMacStatus;
 
     ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
 
     Status = NwifiDoRequest(Adapter, NdisRequestQueryInformation, OID_DOT11_MAC_ADDRESS,
                             &QueriedMac, sizeof(QueriedMac), &Bytes);
+    QueryMacStatus = Status;
     if (Status == NDIS_STATUS_SUCCESS && Bytes >= IEEE80211_ADDR_LEN)
         RtlCopyMemory(Adapter->MacAddress, QueriedMac, IEEE80211_ADDR_LEN);
 
@@ -373,6 +384,10 @@ NwifiPrepareLowerAdapter(
     if (Status != NDIS_STATUS_SUCCESS)
         DPRINT1("NWIFI: set lower packet filter failed 0x%08X\n", Status);
 
+    DPRINT("NWIFI: interface %u MAC %02x:%02x:%02x:%02x:%02x:%02x ready (OID_DOT11_MAC_ADDRESS status 0x%08X)\n",
+            Adapter->InterfaceIndex,
+            Adapter->MacAddress[0], Adapter->MacAddress[1], Adapter->MacAddress[2],
+            Adapter->MacAddress[3], Adapter->MacAddress[4], Adapter->MacAddress[5], QueryMacStatus);
     DPRINT("NWIFI: interface %u MAC %02x:%02x:%02x:%02x:%02x:%02x ready\n",
             Adapter->InterfaceIndex,
             Adapter->MacAddress[0], Adapter->MacAddress[1], Adapter->MacAddress[2],
