@@ -1,0 +1,100 @@
+; PROJECT:     LiberNT Atheros AR5212/AR5424 Native 802.11 Miniport
+; LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
+; PURPOSE:     Atheros AR5212-family PCI/PCIe Native Wi-Fi miniport installation file
+; COPYRIGHT:   Copyright 2026 Ahmed ARIF <arif.ing@outlook.com>
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Net
+ClassGUID   = {4d36e972-e325-11ce-bfc1-08002be10318}
+Provider    = %LiberNT%
+DriverVer   = 10/15/2026,1.0.0.0
+CatalogFile = netar5212.cat
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[Manufacturer]
+%LiberNT% = Models,NTx86,NTamd64,NTarm64,NTRISCV64
+
+[Models.NTx86]
+%rt.DeviceDesc% = rt.ndi, PCI\VEN_168C&DEV_0013
+%rt.DeviceDesc% = rt.ndi, PCI\VEN_168C&DEV_001A
+%rt.DeviceDesc% = rt.ndi, PCI\VEN_168C&DEV_001B
+%rt.DeviceDesc% = rt.ndi, PCI\VEN_168C&DEV_001C
+%rt.DeviceDesc% = rt.ndi, PCI\VEN_168C&DEV_001D
+%rt.DeviceDesc% = rt.ndi, PCI\VEN_168C&DEV_1014
+
+[Models.NTamd64]
+%rt.DeviceDesc% = rt.ndi, PCI\VEN_168C&DEV_0013
+%rt.DeviceDesc% = rt.ndi, PCI\VEN_168C&DEV_001A
+%rt.DeviceDesc% = rt.ndi, PCI\VEN_168C&DEV_001B
+%rt.DeviceDesc% = rt.ndi, PCI\VEN_168C&DEV_001C
+%rt.DeviceDesc% = rt.ndi, PCI\VEN_168C&DEV_001D
+%rt.DeviceDesc% = rt.ndi, PCI\VEN_168C&DEV_1014
+
+[Models.NTarm64]
+%rt.DeviceDesc% = rt.ndi, PCI\VEN_168C&DEV_0013
+%rt.DeviceDesc% = rt.ndi, PCI\VEN_168C&DEV_001A
+%rt.DeviceDesc% = rt.ndi, PCI\VEN_168C&DEV_001B
+%rt.DeviceDesc% = rt.ndi, PCI\VEN_168C&DEV_001C
+%rt.DeviceDesc% = rt.ndi, PCI\VEN_168C&DEV_001D
+%rt.DeviceDesc% = rt.ndi, PCI\VEN_168C&DEV_1014
+
+[Models.NTRISCV64]
+%rt.DeviceDesc% = rt.ndi, PCI\VEN_168C&DEV_0013
+%rt.DeviceDesc% = rt.ndi, PCI\VEN_168C&DEV_001A
+%rt.DeviceDesc% = rt.ndi, PCI\VEN_168C&DEV_001B
+%rt.DeviceDesc% = rt.ndi, PCI\VEN_168C&DEV_001C
+%rt.DeviceDesc% = rt.ndi, PCI\VEN_168C&DEV_001D
+%rt.DeviceDesc% = rt.ndi, PCI\VEN_168C&DEV_1014
+
+[rt.ndi]
+Characteristics = 0x84
+*IfType = 71
+*MediaType = 16
+*PhysicalMediaType = 9
+BusType         = 5
+AddReg          = rt.reg
+CopyFiles       = rt.CopyFiles
+
+[rt.ndi.Services]
+AddService = ar5212, 2, rt.Service, rt.EventLog
+
+[rt.reg]
+HKR, ,                   *IfType,    0x00010001, 71
+HKR, ,                   *MediaType, 0x00010001, 16
+HKR, ,                   *PhysicalMediaType, 0x00010001, 9
+HKR, Ndi,               Service,    0, "ar5212"
+HKR, Ndi\Interfaces,    UpperRange, 0, "ndis5"
+HKR, Ndi\Interfaces,    LowerRange, 0, "nativewifi"
+
+[rt.CopyFiles]
+ar5212.sys
+
+[rt.Service]
+DisplayName    = %rt.ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %12%\ar5212.sys
+LoadOrderGroup = NDIS
+
+[rt.EventLog]
+AddReg = rt.EventLog.Reg
+
+[rt.EventLog.Reg]
+HKR, , EventMessageFile, 0x00020000, "%%SystemRoot%%\System32\netevent.dll"
+HKR, , TypesSupported,   0x00010001, 7
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+ar5212.sys = 1
+
+[Strings]
+LiberNT        = "LiberNT Team"
+rt.DeviceDesc  = "Atheros AR5212/AR5424 802.11a/b/g Wireless Adapter (LiberNT)"
+rt.ServiceDesc = "LiberNT Atheros AR5212 WiFi Driver"
+DiskName       = "LiberNT Atheros AR5212 WiFi Driver Installation Disk"

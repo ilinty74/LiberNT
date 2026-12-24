@@ -540,3 +540,10 @@ Used Version: git commit b9d852d0c2
 License: MIT (https://spdx.org/licenses/MIT.html)
 URL: https://github.com/microsoft/fluentui-system-icons
 Modifications: media/fonts/segmdl2.py puts the icons listed in media/fonts/segmdl2.map at the codes of the Windows symbol font, without the padding around them
+
+Title: Atheros HAL (ath_hal)
+Path: drivers/network/dd/ar5212/hal, drivers/network/dd/ar5212/compat/net80211, drivers/network/dd/ar5212/compat/sys/queue.h
+Used Version: FreeBSD 903d08e (2026-12-23), sys/dev/ath/ath_hal, sys/net80211, sys/sys/queue.h
+License: ISC (https://spdx.org/licenses/ISC.html); net80211 headers BSD-2-Clause, queue.h BSD-3-Clause
+URL: https://cgit.freebsd.org/src/tree/sys/dev/ath/ath_hal
+Modifications: include paths adjusted; the QCA9565 and QCA9530 names removed from ath_hal_mac_name; the SoC radios ar2316.c and ar2317.c left out. drivers/network/dd/ar5212/compat provides the OS interface the HAL uses, and athhal.c is the only file that includes both the HAL and the NT headers
