@@ -1386,7 +1386,6 @@ AtwIndicateDisassociation(
     AtwIndicateDot11Status(Adapter, NDIS_STATUS_DOT11_DISASSOCIATION, &Params, sizeof(Params));
 }
 
-static
 VOID
 AtwLeave(
     _In_ PATW_ADAPTER Adapter,
@@ -1459,6 +1458,15 @@ AtwDoConnect(
     }
 
     DPRINT1("AR5212: joining %.*s on channel %lu rssi %ld\n", Bss->SsidLength, Bss->Ssid, Bss->Channel, Bss->Rssi);
+    {
+        const UCHAR* Rsn = AtwFindIe(Bss->Ies, Bss->IeLength, DOT11_IE_RSN);
+        if (Rsn && Rsn[1] >= 8)
+            DPRINT1("AR5212: RSN group cipher %02x-%02x-%02x:%u, %u pairwise suite(s), first %02x-%02x-%02x:%u\n",
+                    Rsn[4], Rsn[5], Rsn[6], Rsn[7],
+                    Rsn[1] >= 10 ? Rsn[8] | (Rsn[9] << 8) : 0,
+                    Rsn[1] >= 14 ? Rsn[10] : 0, Rsn[1] >= 14 ? Rsn[11] : 0,
+                    Rsn[1] >= 14 ? Rsn[12] : 0, Rsn[1] >= 14 ? Rsn[13] : 0);
+    }
 
     AtwSetChannel(Adapter, Bss->Channel);
     AtwSetBssid(Adapter, Bss->Bssid);

@@ -278,6 +278,14 @@ struct _ATW_ADAPTER
     /* Link statistics printed every 10 s while associated */
     ULONG RxOverruns;
     ULONG TxRetries;
+    ULONG TxStalls;
+    ULONG RxReplayDrops;
+    ULONG RxUcastSeen, RxUcastOk, RxGroupSeen, RxGroupOk;
+    ULONG RxReplayStreak;
+    ULONG RxUndecrypted;
+    ULONG RxSwRecovered;
+    ULONG TxFailStreak;             /* unicast data frames lost in a row */
+    ULONGLONG LastTxProgress;
     ULONG TxLowerRate;
     ULONGLONG LastStats;
     ULONG64 StatsTxBytes;
@@ -292,6 +300,7 @@ VOID AtwWakeWorker(_In_ PATW_ADAPTER Adapter);
 NDIS_STATUS AtwPciInitialize(_In_ PATW_ADAPTER Adapter, _In_ PNDIS_MINIPORT_INIT_PARAMETERS InitParameters);
 VOID AtwPciCleanup(_In_ PATW_ADAPTER Adapter);
 VOID AtwPeriodic(_In_ PATW_ADAPTER Adapter);
+VOID AtwLeave(_In_ PATW_ADAPTER Adapter, _In_ BOOLEAN SendDeauth, _In_ ULONG Reason);
 NTSTATUS AtwStartReceive(_In_ PATW_ADAPTER Adapter);
 VOID AtwStopIo(_In_ PATW_ADAPTER Adapter);
 NTSTATUS AtwSendFrame(_In_ PATW_ADAPTER Adapter, _In_reads_bytes_(Length) const UCHAR* Frame, _In_ ULONG Length, _In_ BOOLEAN Management, _In_opt_ PNET_BUFFER_LIST Nbl);

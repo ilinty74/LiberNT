@@ -742,8 +742,6 @@ AthSetCcmpKey(PATH_GLUE Glue, unsigned int Index, const unsigned char Key[16], c
     Kv.kv_type = HAL_CIPHER_AES_CCM;
     Kv.kv_len = 16;
     OS_MEMCPY(Kv.kv_val, Key, 16);
-    /* Group keys sit in slots 0-3 with no address (looked up by key id);
-     * the pairwise key carries the AP's address for the key search. */
     Ok = Glue->Ah->ah_setKeyCacheEntry(Glue->Ah, Index, &Kv, Mac ? Mac : Zero, AH_FALSE) ? 1 : 0;
     OS_MEMZERO(&Kv, sizeof(Kv));
     return Ok;

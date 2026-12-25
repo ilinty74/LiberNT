@@ -55,12 +55,45 @@ AtwFrameHeaderLength(
     return min(HeaderLength, Length);
 }
 
+/* Unicast replay check, called with Adapter->Lock held. A packet number
+ * that does not grow is dropped; but if the counter itself got stuck far
+ * ahead (32 authentic frames in a row all look old) resynchronise to the
+ * AP instead of silently dropping everything until the next reconnect. */
+static
+BOOLEAN
+AtwCheckUnicastPn(
+    _In_ PATW_ADAPTER Adapter,
+    _In_ ULONGLONG Pn)
+{
+    if (Pn > Adapter->DataRxPn)
+    {
+        Adapter->DataRxPn = Pn;
+        Adapter->RxReplayStreak = 0;
+        return TRUE;
+    }
+
+    Adapter->RxReplayDrops++;
+    if (++Adapter->RxReplayStreak == 4 || (Adapter->RxReplayStreak % 8) == 0)
+        DPRINT1("AR5212: unicast frame dropped as replay, pn %I64u last %I64u (%lu in a row)\n",
+                Pn, Adapter->DataRxPn, Adapter->RxReplayStreak);
+    if (Adapter->RxReplayStreak >= 32)
+    {
+        DPRINT1("AR5212: receive packet number stuck at %I64u, resynchronising to %I64u\n",
+                Adapter->DataRxPn, Pn);
+        Adapter->DataRxPn = Pn;
+        Adapter->RxReplayStreak = 0;
+        return TRUE;
+    }
+    return FALSE;
+}
+
 static
 BOOLEAN
 AtwSoftwareDecrypt(
     _In_ PATW_ADAPTER Adapter,
     _Inout_updates_bytes_(*Length) PUCHAR Frame,
-    _Inout_ PULONG Length)
+    _Inout_ PULONG Length,
+    _In_ BOOLEAN Fallback)
 {
     ULONG HeaderLength = AtwFrameHeaderLength(Frame, *Length);
     PUCHAR Body = Frame + HeaderLength;
@@ -74,7 +107,8 @@ AtwSoftwareDecrypt(
     KeyId = Body[3] >> 6;
 
     NdisAcquireSpinLock(&Adapter->Lock);
-    Valid = Adapter->SoftwareCrypto && (Group ? Adapter->GroupKeyValid[KeyId] : Adapter->MgmtKeyValid);
+    Valid = (Adapter->SoftwareCrypto || Fallback) &&
+            (Group ? Adapter->GroupKeyValid[KeyId] : Adapter->MgmtKeyValid);
     if (Valid)
         RtlCopyMemory(Tk, Group ? Adapter->GroupKey[KeyId] : Adapter->MgmtTk, sizeof(Tk));
     NdisReleaseSpinLock(&Adapter->Lock);
@@ -89,15 +123,15 @@ AtwSoftwareDecrypt(
     NdisAcquireSpinLock(&Adapter->Lock);
     if (Group)
     {
-        Valid = Pn > Adapter->GroupRxPn[KeyId];
+        Valid = Adapter->GroupKeyValid[KeyId] && Pn > Adapter->GroupRxPn[KeyId];
         if (Valid)
             Adapter->GroupRxPn[KeyId] = Pn;
+        else
+            Adapter->RxReplayDrops++;
     }
     else
     {
-        Valid = Pn > Adapter->DataRxPn;
-        if (Valid)
-            Adapter->DataRxPn = Pn;
+        Valid = AtwCheckUnicastPn(Adapter, Pn);
     }
     NdisReleaseSpinLock(&Adapter->Lock);
     if (!Valid)
@@ -174,12 +208,12 @@ AtwHardwareDecap(
         Valid = Pn > Adapter->GroupRxPn[KeyId];
         if (Valid)
             Adapter->GroupRxPn[KeyId] = Pn;
+        else
+            Adapter->RxReplayDrops++;
     }
     else
     {
-        Valid = Adapter->PairwiseKeyInstalled && Pn > Adapter->DataRxPn;
-        if (Valid)
-            Adapter->DataRxPn = Pn;
+        Valid = Adapter->PairwiseKeyInstalled && AtwCheckUnicastPn(Adapter, Pn);
     }
     NdisReleaseSpinLock(&Adapter->Lock);
     if (!Valid)
@@ -256,6 +290,21 @@ AtwRxInitRing(
     Adapter->RxNext = 0;
 }
 
+
+static
+BOOLEAN
+AtwChipDecryptedGroup(
+    _In_reads_bytes_(Length) const UCHAR* Frame,
+    _In_ ULONG Length)
+{
+    static const UCHAR Llc[6] = { 0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00 };
+    ULONG Hl = AtwFrameHeaderLength((PUCHAR)Frame, Length);
+
+    if (Length < Hl + RSNA_CCMP_HDR_LEN + sizeof(Llc) + RSNA_CCMP_MIC_LEN)
+        return FALSE;
+    return RtlEqualMemory(Frame + Hl + RSNA_CCMP_HDR_LEN, Llc, sizeof(Llc));
+}
+
 static
 VOID
 AtwHandleFrame(
@@ -273,20 +322,77 @@ AtwHandleFrame(
     }
     else if ((Frame[0] & DOT11_FC0_TYPE_MASK) == DOT11_FC0_TYPE_DATA)
     {
+        BOOLEAN Group = (Frame[4] & 0x01) != 0;
+        BOOLEAN Delivered = FALSE;
+
+        /* Data from other networks on the channel is none of our business
+         * (and cannot be decrypted with our keys). */
+        if (Length < DOT11_HEADER_LENGTH || !RtlEqualMemory(Frame + 10, Adapter->ConnectedBssid, ATW_ADDRESS_LENGTH))
+            return;
+        if (Group)
+            Adapter->RxGroupSeen++;
+        else
+            Adapter->RxUcastSeen++;
+
         if (Frame[1] & DOT11_FC1_PROTECTED)
         {
             if (Adapter->SoftwareCrypto)
             {
-                if (AtwSoftwareDecrypt(Adapter, Frame, &Length))
-                    AtwReceiveData(Adapter, Frame, Length, Info->Rssi, Info->RateKbps);
+                Delivered = AtwSoftwareDecrypt(Adapter, Frame, &Length, FALSE);
             }
-            else if (Info->HwDecrypted && AtwHardwareDecap(Adapter, Frame, &Length))
+            else if (Info->HwDecrypted)
             {
-                AtwReceiveData(Adapter, Frame, Length, Info->Rssi, Info->RateKbps);
+                Delivered = AtwHardwareDecap(Adapter, Frame, &Length);
+            }
+            else if (Group && !(Info->Status & (ATH_RXERR_DECRYPT | ATH_RXERR_MIC)) &&
+                     AtwChipDecryptedGroup(Frame, Length))
+            {
+                /* The AR5212 decrypts group frames with the key picked by
+                 * key id but reports a key-cache miss, since no address
+                 * matched. The body is already plain (MIC still attached). */
+                Delivered = AtwHardwareDecap(Adapter, Frame, &Length);
+            }
+            else
+            {
+                ULONG Hl = AtwFrameHeaderLength(Frame, Length);
+                UCHAR MissKeyId = Length > Hl + 3 ? Frame[Hl + 3] >> 6 : 9;
+                UCHAR Iv[4] = { 0 };
+                ULONG RawLength = Length;
+
+                if (Length > Hl + 4)
+                    RtlCopyMemory(Iv, Frame + Hl, 4);
+                Adapter->RxUndecrypted++;
+                Delivered = AtwSoftwareDecrypt(Adapter, Frame, &Length, TRUE);
+                if (Delivered)
+                {
+                    Adapter->RxSwRecovered++;
+                    if ((Adapter->RxSwRecovered % 16) == 1)
+                        DPRINT1("AR5212: %s frame missed by the chip, decrypted in software (%lu)\n",
+                                Group ? "group" : "unicast", Adapter->RxSwRecovered);
+                }
+                else if ((Adapter->RxUndecrypted % 16) == 1)
+                {
+                    if (Group)
+                        DPRINT1("AR5212: group frame fc %02x %02x, header %lu, length %lu, iv %02x %02x %02x %02x, keys valid %u%u%u%u\n",
+                                Frame[0], Frame[1], Hl, RawLength, Iv[0], Iv[1], Iv[2], Iv[3],
+                                Adapter->GroupKeyValid[0], Adapter->GroupKeyValid[1],
+                                Adapter->GroupKeyValid[2], Adapter->GroupKeyValid[3]);
+                    DPRINT1("AR5212: protected %s frame from the AP dropped, not decrypted (%lu, status 0x%x, key id %u)\n",
+                            Group ? "group" : "unicast", Adapter->RxUndecrypted, Info->Status, MissKeyId);
+                }
             }
         }
         else
         {
+            Delivered = TRUE;
+        }
+
+        if (Delivered)
+        {
+            if (Group)
+                Adapter->RxGroupOk++;
+            else
+                Adapter->RxUcastOk++;
             AtwReceiveData(Adapter, Frame, Length, Info->Rssi, Info->RateKbps);
         }
     }
@@ -412,6 +518,12 @@ AtwTxProcessLocked(
             *Tail = NULL;
             Slot->Nbl = NULL;
         }
+        if (!FailAll)
+        {
+            Adapter->LastTxProgress = KeQueryInterruptTime();
+            if (Slot->RateControlled)
+                Adapter->TxFailStreak = (Status == NDIS_STATUS_SUCCESS) ? 0 : Adapter->TxFailStreak + 1;
+        }
         Slot->InUse = FALSE;
         Adapter->TxHead = (Adapter->TxHead + 1) % ATW_TX_RING;
         Adapter->TxCount--;
@@ -468,6 +580,8 @@ AtwQueueFrame(
         AthTxLink(Adapter->TxSlot[Previous].Desc, Slot->DescPhys);
     }
 
+    if (Adapter->TxCount == 0)
+        Adapter->LastTxProgress = KeQueryInterruptTime();
     Adapter->TxTail = (Adapter->TxTail + 1) % ATW_TX_RING;
     Adapter->TxCount++;
     InterlockedIncrement(&Adapter->TxPending);
@@ -838,6 +952,9 @@ AtwInstallKey(
     }
     else
     {
+        /* Kept in software too: frames the chip misses in its key cache
+         * (status KEYMISS) are decrypted in software instead of dropped. */
+        RtlCopyMemory(Adapter->GroupKey[KeyIndex], Key, 16);
         Adapter->GroupRxPn[KeyIndex] = 0;
         Adapter->GroupKeyValid[KeyIndex] = TRUE;
     }
@@ -882,15 +999,44 @@ AtwPeriodic(
     if (!Adapter->HardwareReady || Adapter->Scanning)
         return;
 
+    /* Transmit watchdog: frames queued but none finished for 3 s means the
+     * queue is stuck; reset the chip on the same channel (keys survive). */
+    {
+        BOOLEAN Stuck;
+
+        NdisAcquireSpinLock(&Adapter->TxLock);
+        Stuck = Adapter->TxCount != 0 && Now - Adapter->LastTxProgress > 3ULL * 10000000ULL;
+        NdisReleaseSpinLock(&Adapter->TxLock);
+        if (Stuck)
+        {
+            Adapter->TxStalls++;
+            DPRINT1("AR5212: transmit queue stuck, resetting the chip (%lu)\n", Adapter->TxStalls);
+            AtwReset(Adapter, Adapter->CurrentChannel, FALSE);
+            Adapter->LastTxProgress = Now;
+        }
+    }
+
+    /* The AP no longer acknowledges anything we send while its beacons
+     * still arrive: treat it as lost so Native Wi-Fi reconnects. */
+    if (Adapter->LinkState == AtwLinkAssociated && Adapter->TxFailStreak >= 30)
+    {
+        DPRINT1("AR5212: %lu frames in a row not acknowledged, dropping the association\n", Adapter->TxFailStreak);
+        Adapter->TxFailStreak = 0;
+        AtwLeave(Adapter, TRUE, DOT11_ASSOC_STATUS_UNREACHABLE);
+        return;
+    }
+
     if (Adapter->LinkState == AtwLinkAssociated && Now - Adapter->LastStats >= 10ULL * 10000000ULL)
     {
         ULONG Seconds = Adapter->LastStats ? (ULONG)((Now - Adapter->LastStats) / 10000000ULL) : 10;
 
         DPRINT1("AR5212: rate %u kbit/s, tx %I64u ok %I64u err (%lu retries, %lu at a lower rate), "
-                "rx %I64u ok %I64u err, %lu rx overruns, %lu/%lu kB/s out/in\n",
+                "rx %I64u ok %I64u err, %lu rx overruns, %lu tx stalls, dropped %lu replay %lu undecrypted (%lu recovered), from AP unicast %lu/%lu group %lu/%lu, %lu/%lu kB/s out/in\n",
                 AthCurrentRateKbps(GLUE(Adapter)), Adapter->TxOk, Adapter->TxError,
                 Adapter->TxRetries, Adapter->TxLowerRate, Adapter->RxOk, Adapter->RxError,
-                Adapter->RxOverruns,
+                Adapter->RxOverruns, Adapter->TxStalls,
+                Adapter->RxReplayDrops, Adapter->RxUndecrypted, Adapter->RxSwRecovered,
+                Adapter->RxUcastOk, Adapter->RxUcastSeen, Adapter->RxGroupOk, Adapter->RxGroupSeen,
                 (ULONG)((Adapter->TxBytes - Adapter->StatsTxBytes) / 1024 / max(Seconds, 1)),
                 (ULONG)((Adapter->RxBytes - Adapter->StatsRxBytes) / 1024 / max(Seconds, 1)));
         Adapter->LastStats = Now;
