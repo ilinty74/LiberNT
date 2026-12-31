@@ -119,7 +119,7 @@ NwifiInitExtStaSendContext(
     SendContext->Header.Revision = DOT11_EXTSTA_SEND_CONTEXT_REVISION_1;
     SendContext->Header.Size = sizeof(DOT11_EXTSTA_SEND_CONTEXT);
     SendContext->usExemptionActionType = ExemptionActionType;
-    SendContext->uPhyId = 0;
+    SendContext->uPhyId = DOT11_PHY_ID_ANY;
     SendContext->uDelayedSleepValue = 0;
     SendContext->pvMediaSpecificInfo = NULL;
     SendContext->uSendFlags = 0;
