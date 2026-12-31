@@ -306,14 +306,7 @@ NwifiTranslateTxFrame(
             NwifiFreeBuiltNbl(Nbl);
             return NULL;
         }
-        SendCtx->Header.Type = NDIS_OBJECT_TYPE_DEFAULT;
-        SendCtx->Header.Revision = DOT11_EXTSTA_SEND_CONTEXT_REVISION_1;
-        SendCtx->Header.Size = sizeof(DOT11_EXTSTA_SEND_CONTEXT);
-        SendCtx->usExemptionActionType = 0;     /* open network: no exemption */
-        SendCtx->uPhyId = 0;                     /* let the miniport choose */
-        SendCtx->uDelayedSleepValue = 0;
-        SendCtx->pvMediaSpecificInfo = NULL;
-        SendCtx->uSendFlags = 0;
+        NwifiInitExtStaSendContext(SendCtx, DOT11_EXEMPT_NO_EXEMPTION);
 
         NET_BUFFER_LIST_INFO(Nbl, MediaSpecificInformation) = SendCtx;
         Nbl->ProtocolReserved[0] = SendCtx;
@@ -546,15 +539,8 @@ NwifiInjectL2Frame(
         NwifiFreeBuiltNbl(Nbl);
         return NDIS_STATUS_RESOURCES;
     }
-    SendCtx->Header.Type = NDIS_OBJECT_TYPE_DEFAULT;
-    SendCtx->Header.Revision = DOT11_EXTSTA_SEND_CONTEXT_REVISION_1;
-    SendCtx->Header.Size = sizeof(DOT11_EXTSTA_SEND_CONTEXT);
-    SendCtx->usExemptionActionType =
-        SendUnencrypted ? DOT11_EXEMPT_ALWAYS : DOT11_EXEMPT_NO_EXEMPTION;
-    SendCtx->uPhyId = 0;
-    SendCtx->uDelayedSleepValue = 0;
-    SendCtx->pvMediaSpecificInfo = NULL;
-    SendCtx->uSendFlags = 0;
+    NwifiInitExtStaSendContext(SendCtx,
+                               SendUnencrypted ? DOT11_EXEMPT_ALWAYS : DOT11_EXEMPT_NO_EXEMPTION);
 
     NET_BUFFER_LIST_INFO(Nbl, MediaSpecificInformation) = SendCtx;
     Nbl->ProtocolReserved[0] = SendCtx;

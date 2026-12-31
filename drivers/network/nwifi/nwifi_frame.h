@@ -107,4 +107,23 @@ NwifiDataHeaderLength(
     }
 }
 
+
+#ifdef DOT11_EXTSTA_SEND_CONTEXT_REVISION_1
+FORCEINLINE
+VOID
+NwifiInitExtStaSendContext(
+    _Out_ PDOT11_EXTSTA_SEND_CONTEXT SendContext,
+    _In_ USHORT ExemptionActionType)
+{
+    SendContext->Header.Type = NDIS_OBJECT_TYPE_DEFAULT;
+    SendContext->Header.Revision = DOT11_EXTSTA_SEND_CONTEXT_REVISION_1;
+    SendContext->Header.Size = sizeof(DOT11_EXTSTA_SEND_CONTEXT);
+    SendContext->usExemptionActionType = ExemptionActionType;
+    SendContext->uPhyId = 0;
+    SendContext->uDelayedSleepValue = 0;
+    SendContext->pvMediaSpecificInfo = NULL;
+    SendContext->uSendFlags = 0;
+}
+#endif
+
 #endif
